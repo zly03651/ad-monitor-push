@@ -25,6 +25,10 @@ const path = require('path');
 const BASE = (process.env.BASE_URL || 'https://ad-monitor-dashboard-87745.app.workbuddy.host').replace(/\/$/, '');
 const SHARECODE = process.env.SHARECODE || 'Q26D2NW5HK';
 const withShare = (u) => u + (u.includes('?') ? '&' : '?') + 'sharecode=' + encodeURIComponent(SHARECODE);
+/* 【2026-11-23 周末漏推双保险】读接口一律带时间戳探针，绕开任何中间层缓存。
+ * 服务端 /api/snapshot 已加 Cache-Control: no-store，但平台外层缓存未必尊重它；
+ * 每次换 URL 是最稳的。注意：日志永远不打印带分享码的 URL（见下方日志纪律）。 */
+const bust = (u) => withShare(u) + '&_t=' + Date.now() + '_' + Math.random().toString(36).slice(2, 8);
 const AP_MIN = Number(process.env.AP_MIN || 60);
 const DRY = process.env.DRY_RUN === '1';
 const STATE_DIR = path.join(process.cwd(), '.state');
@@ -99,7 +103,7 @@ async function login() {
 }
 
 async function snapshot(cookie) {
-  const r = await fetch(withShare(BASE + '/api/snapshot'), { headers: cookie ? { Cookie: cookie } : {} });
+  const r = await fetch(bust(BASE + '/api/snapshot'), { headers: cookie ? { Cookie: cookie } : {} });
   if (r.status !== 200) throw new Error('/api/snapshot 返回 ' + r.status);
   const j = await r.json();
   return (j && j.data) ? j.data : j;      /* 该端点裸返回，两种都兼容 */
@@ -112,7 +116,7 @@ async function snapshot(cookie) {
  * 查询失败（端点不在/网络抖动）按"沙箱没推过"处理 —— 可用性优先于去重，宁可多推不漏推。 */
 async function pushedNames(cookie) {
   try {
-    const r = await fetch(withShare(BASE + '/api/notify/pushed'), { headers: cookie ? { Cookie: cookie } : {} });
+    const r = await fetch(bust(BASE + '/api/notify/pushed'), { headers: cookie ? { Cookie: cookie } : {} });
     if (r.status !== 200) throw new Error('HTTP ' + r.status);
     const j = await r.json();
     const items = (j && j.items) || [];
@@ -134,7 +138,7 @@ async function pushedNames(cookie) {
  * 台账查询失败按"没推过"处理：宁可多推，不漏推。 */
 async function sandboxPushedNames(cookie, dayWanted, idToName) {
   try {
-    const r = await fetch(withShare(BASE + '/api/notify/ledger'), { headers: cookie ? { Cookie: cookie } : {} });
+    const r = await fetch(bust(BASE + '/api/notify/ledger'), { headers: cookie ? { Cookie: cookie } : {} });
     if (r.status !== 200) throw new Error('HTTP ' + r.status);
     const j = await r.json();
     const pl = (j && j.pushLog) || {};
@@ -213,7 +217,7 @@ function buildMessage(targets, title) {
  * 查询失败不挡主流程：digest 照发，只是这条不带 @。 */
 async function mentionItems(cookie) {
   try {
-    const r = await fetch(withShare(BASE + '/api/notify/mentions'), { headers: cookie ? { Cookie: cookie } : {} });
+    const r = await fetch(bust(BASE + '/api/notify/mentions'), { headers: cookie ? { Cookie: cookie } : {} });
     if (r.status !== 200) throw new Error('HTTP ' + r.status);
     const j = await r.json();
     return (j && j.items) || [];
@@ -290,29 +294,33 @@ function writeState(s) {
 
   const cookie = await login();
   log('已过口令闸');
-  /* 【先唤醒、等一轮同步、再读数（2026-11-02）】沙箱是"访问唤醒"型：这次请求把实例
-   * 唤醒后，第一次读到的往往是**上次落盘的旧快照**（同步轮次还没跑完）—— 周末延迟
-   * 2.5 小时就是这么来的。所以这里读两次：第一次唤醒 + 顺手触发同步，等 SYNC_WAIT_MS
-   * （默认 20 秒，沙箱同步间隔 5 秒，够跑完一轮），再读第二次，取同步时间更新的那份。
-   * 两次读的间隙实例保持存活（本次连接还没断），同步在后台继续跑。 */
-  const s1 = await snapshot(cookie);
-  log('第一次快照：' + (s1.campaigns || []).length + ' 个计划 · 同步时间 '
-    + (((s1.sync || {}).lastSyncTs) ? new Date(s1.sync.lastSyncTs).toISOString() : '未知'));
-  await new Promise(r => setTimeout(r, Number(process.env.SYNC_WAIT_MS || 20000)));
-  const s2 = await snapshot(cookie);
-  const ts1 = Number((s1.sync || {}).lastSyncTs) || 0;
-  const ts2 = Number((s2.sync || {}).lastSyncTs) || 0;
-  const snap = ts2 >= ts1 ? s2 : s1;
-  const newestTs = Math.max(ts1, ts2);
-  log((ts2 >= ts1 ? '第二次' : '第一次（第二次反而旧，罕见）') + '快照：' + (snap.campaigns || []).length
-    + ' 个计划 · 同步时间 ' + (newestTs ? new Date(newestTs).toISOString() : '未知'));
+  /* 【先唤醒、等多轮同步、再读数（2026-11-23 加固）】沙箱是"访问唤醒"型：
+   * 唤醒后的第一次读常常是**上次落盘的旧快照**，而一轮同步（拉后台数据 + 归一 +
+   * 对账 + 状态回读）有时要几十秒。旧版只读两次、间隔固定 20 秒，周末连续两天
+   * 读到的都是 11-20 的副本；用户一访问、数据真回来了，内容指纹又把真数据挡掉。
+   * 现在改成"读到新鲜为止"：最多 WAKE_TRIES 次（默认 4），每次间隔 SYNC_WAIT_MS
+   * （默认 15 秒，总等待 <1 分钟，不会撞 Actions 5 分钟超时）。期间连接一直活着，
+   * 同步在后台继续跑。仍读不到新鲜快照就交给下面的旧快照闸：跳过且不写 state。 */
+  const STALE_MS = Number(process.env.SNAPSHOT_MAX_AGE_MS || 6 * 3600e3);
+  const WAKE_FRESH_MS = Number(process.env.WAKE_FRESH_MS || 5 * 60e3);
+  const WAKE_TRIES = Number(process.env.WAKE_TRIES || 4);
+  const WAIT_MS = Number(process.env.SYNC_WAIT_MS || 15000);
+  let snap = null, newestTs = 0;
+  for (let i = 1; i <= WAKE_TRIES; i++) {
+    const s = await snapshot(cookie);
+    const ts = Number((s.sync || {}).lastSyncTs) || 0;
+    if (!snap || ts > newestTs) { newestTs = ts; snap = s; }
+    log('第 ' + i + ' 次快照：' + (s.campaigns || []).length + ' 个计划 · 同步时间 '
+      + (ts ? new Date(ts).toISOString() : '未知'));
+    if (ts && Date.now() - ts <= WAKE_FRESH_MS) break;
+    if (i < WAKE_TRIES) await new Promise(r => setTimeout(r, WAIT_MS));
+  }
 
   /* 【2026-11-23 周末两天没推的根因】沙箱是"访问唤醒"型：周末没人开看板时，
    * 快照会停在几天前。旧版拿旧快照照常判 AP、照常做昨日补报，还把
    * st.key / st.compensatedFor 写成"已处理" —— 等用户一访问、真数据来了，
    * 反而被内容指纹当成重复内容挡掉，昨天也永远不再补。旧快照一律不参与判定、
    * 不落 state；下次快照新鲜时该推的照推。 */
-  const STALE_MS = Number(process.env.SNAPSHOT_MAX_AGE_MS || 6 * 3600e3);
   if (newestTs > 0 && Date.now() - newestTs > STALE_MS) {
     log('快照过期 ' + Math.round((Date.now() - newestTs) / 3600000) + ' 小时（阈值 '
       + Math.round(STALE_MS / 3600000) + 'h），本轮跳过判定与补报，不写去重状态');
