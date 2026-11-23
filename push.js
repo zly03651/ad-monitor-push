@@ -303,8 +303,21 @@ function writeState(s) {
   const ts1 = Number((s1.sync || {}).lastSyncTs) || 0;
   const ts2 = Number((s2.sync || {}).lastSyncTs) || 0;
   const snap = ts2 >= ts1 ? s2 : s1;
+  const newestTs = Math.max(ts1, ts2);
   log((ts2 >= ts1 ? '第二次' : '第一次（第二次反而旧，罕见）') + '快照：' + (snap.campaigns || []).length
-    + ' 个计划 · 同步时间 ' + (Math.max(ts1, ts2) ? new Date(Math.max(ts1, ts2)).toISOString() : '未知'));
+    + ' 个计划 · 同步时间 ' + (newestTs ? new Date(newestTs).toISOString() : '未知'));
+
+  /* 【2026-11-23 周末两天没推的根因】沙箱是"访问唤醒"型：周末没人开看板时，
+   * 快照会停在几天前。旧版拿旧快照照常判 AP、照常做昨日补报，还把
+   * st.key / st.compensatedFor 写成"已处理" —— 等用户一访问、真数据来了，
+   * 反而被内容指纹当成重复内容挡掉，昨天也永远不再补。旧快照一律不参与判定、
+   * 不落 state；下次快照新鲜时该推的照推。 */
+  const STALE_MS = Number(process.env.SNAPSHOT_MAX_AGE_MS || 6 * 3600e3);
+  if (newestTs > 0 && Date.now() - newestTs > STALE_MS) {
+    log('快照过期 ' + Math.round((Date.now() - newestTs) / 3600000) + ' 小时（阈值 '
+      + Math.round(STALE_MS / 3600000) + 'h），本轮跳过判定与补报，不写去重状态');
+    return;
+  }
 
   let targets = pickTargets(snap);
   log('命中判据：' + targets.length + ' 个');
@@ -331,20 +344,26 @@ function writeState(s) {
     const sb = await sandboxPushedNames(cookie, yesterday, idToName);
     if (sb) sb.forEach(n => pushedYday.add(n));
     const yd = pickTargetsFromHistory(snap, yesterday);
-    const missed = yd.filter(x => !pushedYday.has(String(x.c.name || '')));
-    if (missed.length) {
-      log('昨日补报：' + yesterday + ' 合格 ' + yd.length + ' 个，其中没推过 ' + missed.length + ' 个');
-      const content = buildMessage(missed,
-        '投放监控 · 昨日补报 ' + missed.length + ' 个（' + yesterday + ' 数据，AP>' + AP_MIN + '）');
-      const r = await push(content);
-      if (!r.ok) { console.error('补报推送失败：' + JSON.stringify(r.detail)); process.exit(1); }
-      const mr = await pushMention(missed.map(x => x.c.ownerName), await mentionItems(cookie));
-      log('补报已推（' + missed.length + ' 个，@=' + (mr.ok ? '已发' : JSON.stringify(mr).slice(0, 120)) + '）');
-      st.pushed = st.pushed || {};
-      st.pushed[yesterday] = (st.pushed[yesterday] || []).concat(missed.map(x => x.c.name));
+    if (!yd.length) {
+      /* 快照里没有昨天那一行（沙箱刚重建 / 历史行还没生成）时绝不能标记已补报：
+       * 一标就永远补不回来了（2026-11-23 实测：11-22 的两条因此整整漏了一天）。 */
+      log('昨日补报：' + yesterday + ' 快照里没有历史行，暂不标记已补报，等数据齐了再补');
+    } else {
+      const missed = yd.filter(x => !pushedYday.has(String(x.c.name || '')));
+      if (missed.length) {
+        log('昨日补报：' + yesterday + ' 合格 ' + yd.length + ' 个，其中没推过 ' + missed.length + ' 个');
+        const content = buildMessage(missed,
+          '投放监控 · 昨日补报 ' + missed.length + ' 个（' + yesterday + ' 数据，AP>' + AP_MIN + '）');
+        const r = await push(content);
+        if (!r.ok) { console.error('补报推送失败：' + JSON.stringify(r.detail)); process.exit(1); }
+        const mr = await pushMention(missed.map(x => x.c.ownerName), await mentionItems(cookie));
+        log('补报已推（' + missed.length + ' 个，@=' + (mr.ok ? '已发' : JSON.stringify(mr).slice(0, 120)) + '）');
+        st.pushed = st.pushed || {};
+        st.pushed[yesterday] = (st.pushed[yesterday] || []).concat(missed.map(x => x.c.name));
+      }
+      st.compensatedFor = yesterday;
+      writeState(st);   /* 标记/记录立刻落盘：后面就算提前 return，补报也不能重复发 */
     }
-    st.compensatedFor = yesterday;
-    writeState(st);   /* 标记/记录立刻落盘：后面就算提前 return，补报也不能重复发 */
   }
 
   if (!targets.length) { log('没有 AP>' + AP_MIN + ' 的重点计划，不推送'); return; }
