@@ -29,7 +29,7 @@ jobs:
           restore-keys: |
             state-
 
-      - name: 运行推送
+      - name: 运行推送（看板快照通道，保留）
         env:
           APP_PASSWORD: ${{ secrets.APP_PASSWORD }}
           WECOM_WEBHOOK: ${{ secrets.WECOM_WEBHOOK }}
@@ -38,6 +38,22 @@ jobs:
           PUSH_START: ${{ vars.PUSH_START }}
           PUSH_END: ${{ vars.PUSH_END }}
         run: node push.js
+
+      # 【2026-12-02 完全独立通道】直连 aidata 自己算 AP，不读看板、不依赖 kf Cookie。
+      # 与上面 push.js 两条都留、各自去重；推送时段变量沿用同一套。
+      - name: 高AP通知（aidata 独立通道）
+        env:
+          AIDATA_USERNAME: ${{ secrets.AIDATA_USERNAME }}
+          AIDATA_SECRET: ${{ secrets.AIDATA_SECRET }}
+          WECOM_WEBHOOK: ${{ secrets.WECOM_WEBHOOK }}
+          WECOM_MENTIONS: ${{ secrets.WECOM_MENTIONS }}
+          AIDATA_RECHARGE_BASIS: ${{ secrets.AIDATA_RECHARGE_BASIS }}
+          AIDATA_OWNER_WHITELIST: ${{ secrets.AIDATA_OWNER_WHITELIST }}
+          AP_MIN: ${{ vars.AP_MIN }}
+          PUSH_DAYS: ${{ vars.PUSH_DAYS }}
+          PUSH_START: ${{ vars.PUSH_START }}
+          PUSH_END: ${{ vars.PUSH_END }}
+        run: node push-aidata.js
 
       - name: 付费用户流失播报（独立群，10:30 / 17:30）
         env:
