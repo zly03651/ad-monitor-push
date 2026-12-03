@@ -17,7 +17,9 @@
  *   · 一个计划当天多行（素材/模板拆分）：spend 累加，充值/付费人数只落第一行
  *
  * 【用户拍板的三个口径（2026-12-02）】
- *   ① 两条推送通道都留：本脚本与看板各自推、各自去重，不读对方台账
+ *   ① 两条推送通道都留：本脚本与看板各自推，但【12-03 加】本脚本推前查看板当天已推
+ *      清单（GET /api/notify/pushed），沙箱推过的同名单计划不再推 —— 消除群里同一条
+ *      计划两种格式两条消息。查询失败按"没推过"处理（可用性优先，宁可多推不漏推）。
  *   ② 不判"在投"：只看 AP>60（aidata 没有 status 字段）
  *   ③ 保留昨日补报：本脚本每天把候选存进 state，次日按快照补推
  *
@@ -39,6 +41,7 @@
  *   AP_MIN                             默认 60
  *   PUSH_DAYS / PUSH_START / PUSH_END   推送时段，默认全天
  *   DRY_RUN=1                          只算不发
+ *   BOARD_BASE / APP_PASSWORD / SHARE_CODE  看板去重查询（可选，缺则跳过跨通道去重）
  * ===================================================================== */
 'use strict';
 
@@ -56,6 +59,10 @@ const BASIS = String(process.env.AIDATA_RECHARGE_BASIS || 'cohort') === 'all' ? 
 const OWNER_WL = String(process.env.AIDATA_OWNER_WHITELIST || '').split(/[,，;；]/).map(s => s.trim()).filter(Boolean);
 const HOOK = String(process.env.WECOM_WEBHOOK || '').trim();
 const MENTIONS_TEXT = String(process.env.WECOM_MENTIONS || '');
+/* 【12-03 跨通道去重】看板已推清单的读取参数。三项缺一即跳过去重（不阻断推送）。 */
+const BOARD_BASE = (process.env.BOARD_BASE || 'https://ad-monitor-dashboard-87745.app.workbuddy.host').replace(/\/+$/, '');
+const BOARD_PW = String(process.env.APP_PASSWORD || '').trim();
+const BOARD_SC = String(process.env.SHARE_CODE || '').trim();
 const AP_MIN = Number(process.env.AP_MIN || 60);
 const DRY = process.env.DRY_RUN === '1';
 const PAGE_SIZE = 2000;
@@ -340,6 +347,51 @@ function inPushWindow() {
   return PUSH_DAYS.has(dow) && min >= PUSH_START && min < PUSH_END;
 }
 
+/* ---------------- 跨通道去重：读看板「今天已推」清单 ----------------
+ * 看板沙箱通道（pushFocusDigest）是事件驱动、比本脚本先推；推前问一次它今天推过
+ * 哪些计划名，同名的不再推。按【计划名】匹配（两套台账的 id 体系不同：看板记
+ * campaignId，本脚本记 aidata 的 code）。日志只打印计数，不打印计划名。 */
+const boardWithShare = (u) => u + (u.includes('?') ? '&' : '?') + 'sharecode=' + encodeURIComponent(BOARD_SC);
+const boardBust = (u) => boardWithShare(u) + '&_t=' + Date.now() + '_' + Math.random().toString(36).slice(2, 8);
+
+async function boardLogin() {
+  const r = await fetch(boardWithShare(BOARD_BASE + '/__login'), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: 'pw=' + encodeURIComponent(BOARD_PW),
+    redirect: 'manual',
+    signal: AbortSignal.timeout(TIMEOUT_MS),
+  });
+  if (r.status === 404) return '';   // 本机开发形态没口令闸
+  const sc = r.headers.getSetCookie ? r.headers.getSetCookie() : [];
+  if (!sc.some(x => /(?:^|;)\s*adm_access=/.test(String(x)))) {
+    throw new Error('看板口令闸登录失败（status ' + r.status + '）');
+  }
+  return sc.map(x => String(x).split(';')[0]).join('; ');
+}
+
+async function sandboxPushedNames() {
+  if (!BOARD_PW || !BOARD_SC) { log('未配看板去重凭据，跳过跨通道去重'); return null; }
+  try {
+    const cookie = await boardLogin();
+    const r = await fetch(boardBust(BOARD_BASE + '/api/notify/pushed'), {
+      headers: cookie ? { Cookie: cookie } : {},
+      signal: AbortSignal.timeout(TIMEOUT_MS),
+    });
+    if (r.status !== 200) throw new Error('HTTP ' + r.status);
+    const j = await r.json();
+    const items = (j && j.items) || [];
+    const dayStart = Date.parse(bjDay() + 'T00:00:00Z') - 8 * 3600e3;   // 北京当天 0 点
+    const set = new Set();
+    items.forEach(x => { if (Number(x.ts) >= dayStart && x.name) set.add(String(x.name)); });
+    log('看板今天已推清单：' + set.size + ' 个');
+    return set;
+  } catch (e) {
+    log('看板已推清单查询失败（' + (e && e.message) + '），按"没推过"处理');
+    return null;
+  }
+}
+
 /* ---------------- 主流程 ---------------- */
 (async () => {
   if (!USER || !SECRET) { console.error('缺少 AIDATA_USERNAME / AIDATA_SECRET'); process.exit(2); }
@@ -395,8 +447,22 @@ function inPushWindow() {
   });
   if (!fresh.length) { writeState(st); log('当前候选均已推过且 AP 未变，不重复打扰'); return; }
 
+  /* 【12-03】再滤一遍看板沙箱今天已推过的（按计划名）。查不到清单(null)就跳过这层。 */
+  const sandboxSet = await sandboxPushedNames();
+  const toPush = sandboxSet ? fresh.filter(x => !sandboxSet.has(String(x.name))) : fresh;
+  if (sandboxSet && toPush.length !== fresh.length) {
+    log('跨通道去重：滤掉 ' + (fresh.length - toPush.length) + ' 个（沙箱已推）');
+  }
+  if (!toPush.length) {
+    /* 不写 pushLog（本脚本没推），下一轮沙箱清单若变化仍可补推 */
+    st.day = day; st.key = ''; st.ts = Date.now();
+    writeState(st);
+    log('候选均已被沙箱推过，本通道不重复打扰');
+    return;
+  }
+
   /* 内容指纹跨天比较：完全相同不重播（防 0 点把昨天重播一遍） */
-  const key = fresh.map(x => x.id + ':' + x.ap.toFixed(0)).join('|');
+  const key = toPush.map(x => x.id + ':' + x.ap.toFixed(0)).join('|');
   if (st.key === key) {
     log('内容与上次推送完全相同，不重播');
     st.day = day; st.key = key; st.ts = Date.now();
@@ -404,12 +470,12 @@ function inPushWindow() {
     return;
   }
 
-  const content = buildMessage(fresh);
+  const content = buildMessage(toPush);
   const r = await pushMarkdown(content);
   if (!r.ok) { console.error('推送失败'); process.exit(1); }
-  const mr = await pushMention(fresh.map(x => x.ownerName));
-  log('已推送 ' + fresh.length + ' 个（@=' + (mr.ok ? '已发' : '未发') + '）');
-  fresh.forEach(x => { (st.pushLog[day] = st.pushLog[day] || {})[x.id] = { day, ap: x.ap, ts: Date.now() }; });
+  const mr = await pushMention(toPush.map(x => x.ownerName));
+  log('已推送 ' + toPush.length + ' 个（@=' + (mr.ok ? '已发' : '未发') + '）');
+  toPush.forEach(x => { (st.pushLog[day] = st.pushLog[day] || {})[x.id] = { day, ap: x.ap, ts: Date.now() }; });
   st.day = day; st.key = key; st.ts = Date.now();
   writeState(st);
 })().catch(e => { console.error('失败：' + (e && e.message)); process.exit(1); });
