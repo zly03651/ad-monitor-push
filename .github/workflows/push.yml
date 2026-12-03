@@ -49,6 +49,10 @@ jobs:
           WECOM_MENTIONS: ${{ secrets.WECOM_MENTIONS }}
           AIDATA_RECHARGE_BASIS: ${{ secrets.AIDATA_RECHARGE_BASIS }}
           AIDATA_OWNER_WHITELIST: ${{ secrets.AIDATA_OWNER_WHITELIST }}
+          # 【12-03 跨通道去重】推前查看板今天已推清单，沙箱推过的同名单计划不重复推。
+          # 只借看板的去重台账，取数仍完全直连 aidata；查不到就按"没推过"处理不影响推送。
+          APP_PASSWORD: ${{ secrets.APP_PASSWORD }}
+          SHARE_CODE: ${{ secrets.SHARE_CODE }}
           AP_MIN: ${{ vars.AP_MIN }}
           PUSH_DAYS: ${{ vars.PUSH_DAYS }}
           PUSH_START: ${{ vars.PUSH_START }}
