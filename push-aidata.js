@@ -4,8 +4,8 @@
  *
  * 【和老 push.js 的根本区别】
  *   老版读主系统看板 /api/snapshot 拿"别人算好的 AP"；本版**直连 aidata**
- *   两张原始表，自己按主系统同一套口径算 AP。不碰看板、不碰 kfadmin、
- *   不需要 APP_PASSWORD / sharecode / 沙箱唤醒 —— kf Cookie 怎么过期都无关。
+ *   两张原始表，自己按主系统同一套口径算 AP。取数不依赖看板、不碰 kfadmin，
+ *   也不需要沙箱先唤醒 —— kf Cookie 怎么过期都无关。看板仅用于可选的跨通道去重。
  *
  * 【口径与主系统逐行对齐（来源：server/sources/backend.js + lib/metrics.js）】
  *   · 计划名 = channel_name，计划编码 = from_channel
