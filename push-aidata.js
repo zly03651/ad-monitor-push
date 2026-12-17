@@ -17,9 +17,10 @@
  *   · 一个计划当天多行（素材/模板拆分）：spend 累加，充值/付费人数只落第一行
  *
  * 【用户拍板的三个口径（2026-12-02）】
- *   ① 两条推送通道都留：本脚本与看板各自推，但【12-03 加】本脚本推前查看板当天已推
- *      清单（GET /api/notify/pushed），沙箱推过的同名单计划不再推 —— 消除群里同一条
- *      计划两种格式两条消息。查询失败按"没推过"处理（可用性优先，宁可多推不漏推）。
+ *   ① 两条推送通道都留：本脚本推前查看板当天已推清单（GET /api/notify/pushed），
+ *      沙箱推过的同名单计划不再推；本脚本先发时，发送后回写同一张台账
+ *      （POST /api/notify/register），沙箱下一轮也不会重复推。
+ *      正文与 @ 合并成一条 text，按负责人拆分，不再「正文一条 + @ 一条」。
  *   ② 不判"在投"：只看 AP>60（aidata 没有 status 字段）
  *   ③ 保留昨日补报：本脚本每天把候选存进 state，次日按快照补推
  *
@@ -312,6 +313,57 @@ async function pushMention(owners) {
   return pushWebhook({ msgtype: 'text', text });
 }
 
+/* 【2026-12-17 单条播报】正文与 @ 合并成一条 text：企业微信 text 支持
+ * mentioned_mobile_list / mentioned_list，能真正 @ 到人；不再先发一张 markdown
+ * 卡片、再单独发一条 @，避免用户看到「两条播报」。按负责人拆分，与沙箱一致。 */
+function buildOwnerText(items, ownerName, titlePrefix) {
+  const head = titlePrefix || '【重点计划】';
+  const lines = [head + ownerName + ' 的重点计划（AP > ' + AP_MIN + '）：' + items.length + ' 个'];
+  items.slice(0, 10).forEach((x, i) => {
+    lines.push((i + 1) + '. ' + x.name + ' · AP ' + Number(x.ap).toFixed(0)
+      + ' · 消耗 ¥' + Math.round(Number(x.spend || 0)));
+  });
+  if (items.length > 10) lines.push('……等 ' + items.length + ' 个（只列前 10 个）');
+  lines.push('——');
+  lines.push('AP = 充值 ÷ 付费用户数；同一计划一天只推一条，AP 数值发生变化（和上次不同）且仍 > '
+    + AP_MIN + ' 会再推。');
+  lines.push(bjNow().toISOString().slice(0, 16).replace('T', ' ') + '（北京时间）');
+  return lines.join('\n');
+}
+
+async function pushText(content, owners) {
+  const m = parseMentions(MENTIONS_TEXT);
+  const mobiles = [], users = [];
+  const seen = new Set();
+  (owners || []).forEach(o => {
+    const key = String(o || '').trim();
+    if (!m[key] || seen.has(key)) return;
+    seen.add(key);
+    (isMobileId(m[key]) ? mobiles : users).push(m[key]);
+  });
+  const text = { content };
+  if (mobiles.length) text.mentioned_mobile_list = mobiles;
+  if (users.length) text.mentioned_list = users;
+  return pushWebhook({ msgtype: 'text', text });
+}
+
+async function pushOwnerTexts(targets, titlePrefix) {
+  const groups = {};
+  (targets || []).forEach(x => {
+    const owner = String(x.ownerName || '').trim();
+    if (!owner) return;                 // 与沙箱一致：没有负责人不推
+    (groups[owner] = groups[owner] || []).push(x);
+  });
+  const sent = [];
+  let allOk = true;
+  for (const owner of Object.keys(groups)) {
+    const r = await pushText(buildOwnerText(groups[owner], owner, titlePrefix), [owner]);
+    if (r.ok) sent.push.apply(sent, groups[owner]);
+    else { allOk = false; console.error('负责人分组推送失败'); }
+  }
+  return { ok: allOk && sent.length > 0, items: sent };
+}
+
 /* ---------------- state ---------------- */
 function readState() {
   try { return JSON.parse(fs.readFileSync(STATE_FILE, 'utf8')); } catch (e) { return {}; }
@@ -392,6 +444,29 @@ async function sandboxPushedNames() {
   }
 }
 
+/* 【2026-12-17 回写去重台账】本通道先发后，沙箱下一轮同步到同一条计划才会看到
+ * 「已经推过且 AP 没变」。发送成功后立刻回写；失败只记日志，不把已发出的消息
+ * 判成失败。X-Push-Key 复用企业微信 webhook（推送凭据），不在日志里打印。 */
+async function registerSandboxPushes(items) {
+  if (DRY || !HOOK || !BOARD_PW || !BOARD_SC || !(items || []).length) return;
+  try {
+    const cookie = await boardLogin();
+    const r = await fetch(boardBust(BOARD_BASE + '/api/notify/register'), {
+      method: 'POST',
+      headers: Object.assign({ 'Content-Type': 'application/json', 'X-Push-Key': HOOK },
+        cookie ? { Cookie: cookie } : {}),
+      body: JSON.stringify({ source: 'aidata', items: items.map(x => ({ name: x.name, ap: x.ap })) }),
+      signal: AbortSignal.timeout(TIMEOUT_MS),
+    });
+    if (r.status !== 200) throw new Error('HTTP ' + r.status);
+    const j = await r.json();
+    log('已回写看板去重台账：' + Number(j.count || 0) + ' 个'
+      + (Number(j.missing || 0) ? '，未匹配 ' + Number(j.missing) : ''));
+  } catch (e) {
+    log('回写看板去重台账失败（' + (e && e.message) + '）；消息已发出，后续可能重复');
+  }
+}
+
 /* ---------------- 主流程 ---------------- */
 (async () => {
   if (!USER || !SECRET) { console.error('缺少 AIDATA_USERNAME / AIDATA_SECRET'); process.exit(2); }
@@ -416,12 +491,10 @@ async function sandboxPushedNames() {
       const logged = st.pushLog[yesterday] || {};
       const missed = yd.filter(x => !logged[x.id]);
       if (missed.length) {
-        const content = buildMessage(missed, '投放监控 · 昨日补报 ' + missed.length + ' 个（' + yesterday + ' 数据，AP>' + AP_MIN + '）');
-        const r = await pushMarkdown(content);
-        if (!r.ok) { console.error('补报推送失败'); process.exit(1); }
-        const mr = await pushMention(missed.map(x => x.ownerName));
-        log('昨日补报已推 ' + missed.length + ' 个（@=' + (mr.ok ? '已发' : '未发') + '）');
-        missed.forEach(x => { (st.pushLog[yesterday] = st.pushLog[yesterday] || {})[x.id] = { day: yesterday, ap: x.ap, ts: Date.now() }; });
+        const sent = await pushOwnerTexts(missed, '【重点计划·昨日补报】');
+        if (!sent.items.length) { console.error('补报推送失败'); process.exit(1); }
+        log('昨日补报已推 ' + sent.items.length + ' 个（正文与 @ 已合并）');
+        sent.items.forEach(x => { (st.pushLog[yesterday] = st.pushLog[yesterday] || {})[x.id] = { day: yesterday, ap: x.ap, ts: Date.now() }; });
       }
       st.compensatedFor = yesterday;
       writeState(st);
@@ -470,12 +543,14 @@ async function sandboxPushedNames() {
     return;
   }
 
-  const content = buildMessage(toPush);
-  const r = await pushMarkdown(content);
-  if (!r.ok) { console.error('推送失败'); process.exit(1); }
-  const mr = await pushMention(toPush.map(x => x.ownerName));
-  log('已推送 ' + toPush.length + ' 个（@=' + (mr.ok ? '已发' : '未发') + '）');
-  toPush.forEach(x => { (st.pushLog[day] = st.pushLog[day] || {})[x.id] = { day, ap: x.ap, ts: Date.now() }; });
-  st.day = day; st.key = key; st.ts = Date.now();
+  const sent = await pushOwnerTexts(toPush);
+  if (!sent.items.length) { console.error('推送失败'); process.exit(1); }
+  /* 先回写沙箱台账，再落自己的 state：即使后面进程被杀，沙箱也不会把这条再推一次。 */
+  await registerSandboxPushes(sent.items);
+  log('已推送 ' + sent.items.length + ' 个（正文与 @ 已合并）');
+  sent.items.forEach(x => { (st.pushLog[day] = st.pushLog[day] || {})[x.id] = { day, ap: x.ap, ts: Date.now() }; });
+  st.day = day;
+  st.key = sent.items.map(x => x.id + ':' + x.ap.toFixed(0)).join('|');
+  st.ts = Date.now();
   writeState(st);
 })().catch(e => { console.error('失败：' + (e && e.message)); process.exit(1); });
