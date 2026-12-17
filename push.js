@@ -12,8 +12,9 @@
  * 【打扰控制】
  *   ① 推送时段（默认：周一~周日 00:00-24:00，全天；可用 PUSH_DAYS/PUSH_START/PUSH_END 收窄）
  *   ② 内容没变就不推（.state/last.json 记上次指纹）
- *   ③ 方案 A（2026-10-29）：推送前查沙箱 /api/notify/pushed，今天沙箱已推过的计划不重推
- *      （查询失败按"没推过"处理，可用性优先）
+ *   ③ 推送前查沙箱 /api/notify/pushed，沙箱已推过的不重推；兜底通道先发时，
+ *      发送后回写 /api/notify/register，沙箱下一轮也不重复推。
+ *      正文与 @ 合并成一条 text，按负责人拆分（2026-12-17）。
  * 需要环境变量：APP_PASSWORD（过访问口令闸）、WECOM_WEBHOOK（群机器人）
  * ===================================================================== */
 'use strict';
@@ -155,6 +156,26 @@ async function sandboxPushedNames(cookie, dayWanted, idToName) {
   }
 }
 
+/* 【2026-12-17 回写去重台账】兜底通道先发时，立刻回写沙箱 pushLog，
+ * 避免沙箱下一轮同步又把同一计划推一次。X-Push-Key 复用企业微信 webhook。 */
+async function registerSandboxPushes(cookie, items) {
+  if (DRY || !HOOK || !(items || []).length) return;
+  try {
+    const r = await fetch(bust(BASE + '/api/notify/register'), {
+      method: 'POST',
+      headers: Object.assign({ 'Content-Type': 'application/json', 'X-Push-Key': HOOK },
+        cookie ? { Cookie: cookie } : {}),
+      body: JSON.stringify({ source: 'snapshot', items: items.map(x => ({ name: x.c.name, ap: x.ap })) }),
+    });
+    if (r.status !== 200) throw new Error('HTTP ' + r.status);
+    const j = await r.json();
+    log('已回写沙箱去重台账：' + Number(j.count || 0) + ' 个'
+      + (Number(j.missing || 0) ? '，未匹配 ' + Number(j.missing) : ''));
+  } catch (e) {
+    log('回写沙箱去重台账失败（' + (e && e.message) + '）；消息已发出，后续可能重复');
+  }
+}
+
 /* 判据与主系统一致：AP 唯一出口 apOf，payUsers=0 不推 */
 const apOf = c => (c && Number(c.payUsers) > 0) ? Number(c.recharge || 0) / Number(c.payUsers) : 0;
 
@@ -278,6 +299,65 @@ async function push(content) {
   return { ok, detail: j };
 }
 
+/* 【2026-12-17 单条播报】正文与 @ 合并成一条 text，按负责人拆分，与沙箱一致。
+ * 企业微信 text 的 mentioned_mobile_list / mentioned_list 才能真 @ 到人。 */
+function buildOwnerText(items, ownerName, titlePrefix) {
+  const head = titlePrefix || '【重点计划】';
+  const lines = [head + ownerName + ' 的重点计划（AP > ' + AP_MIN + '）：' + items.length + ' 个'];
+  items.slice(0, 10).forEach((x, i) => {
+    lines.push((i + 1) + '. ' + x.c.name + ' · AP ' + Number(x.ap).toFixed(0)
+      + ' · 消耗 ¥' + Math.round(Number(x.c.spend || 0)));
+  });
+  if (items.length > 10) lines.push('……等 ' + items.length + ' 个（只列前 10 个）');
+  lines.push('——');
+  lines.push('AP = 充值 ÷ 付费用户数；同一计划一天只推一条，AP 数值发生变化（和上次不同）且仍 > '
+    + AP_MIN + ' 会再推。');
+  lines.push(new Date(Date.now() + 8 * 3600e3).toISOString().slice(0, 16).replace('T', ' ') + '（北京时间）');
+  return lines.join('\n');
+}
+
+async function pushText(content, owners, mentionList) {
+  const byName = {};
+  (mentionList || []).forEach(x => { byName[String(x.name || '').trim()] = x; });
+  const mobiles = [], users = [];
+  const seen = new Set();
+  (owners || []).forEach(o => {
+    const key = String(o || '').trim();
+    const m = byName[key];
+    if (!m || !m.id || seen.has(key)) return;
+    seen.add(key);
+    (m.mobile ? mobiles : users).push(m.id);
+  });
+  const text = { content };
+  if (mobiles.length) text.mentioned_mobile_list = mobiles;
+  if (users.length) text.mentioned_list = users;
+  if (DRY) { console.log('--- DRY RUN，单条 text ' + content.length + ' 字符（明细已脱敏）---'); return { ok: true, dry: true }; }
+  const r = await fetch(HOOK, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ msgtype: 'text', text }),
+  });
+  const j = await r.json().catch(() => ({}));
+  return { ok: !!(j && (j.errcode === 0 || j.errcode === undefined)), detail: j };
+}
+
+async function pushOwnerTexts(targets, mentionList, titlePrefix) {
+  const groups = {};
+  (targets || []).forEach(x => {
+    const owner = String(x.c.ownerName || '').trim();
+    if (!owner) return;
+    (groups[owner] = groups[owner] || []).push(x);
+  });
+  const sent = [];
+  let allOk = true;
+  for (const owner of Object.keys(groups)) {
+    const r = await pushText(buildOwnerText(groups[owner], owner, titlePrefix), [owner], mentionList);
+    if (r.ok) sent.push.apply(sent, groups[owner]);
+    else { allOk = false; console.error('负责人分组推送失败'); }
+  }
+  return { ok: allOk && sent.length > 0, items: sent };
+}
+
 function readState() {
   try { return JSON.parse(fs.readFileSync(STATE_FILE, 'utf8')); } catch (e) { return {}; }
 }
@@ -360,14 +440,11 @@ function writeState(s) {
       const missed = yd.filter(x => !pushedYday.has(String(x.c.name || '')));
       if (missed.length) {
         log('昨日补报：' + yesterday + ' 合格 ' + yd.length + ' 个，其中没推过 ' + missed.length + ' 个');
-        const content = buildMessage(missed,
-          '投放监控 · 昨日补报 ' + missed.length + ' 个（' + yesterday + ' 数据，AP>' + AP_MIN + '）');
-        const r = await push(content);
-        if (!r.ok) { console.error('补报推送失败：' + JSON.stringify(r.detail)); process.exit(1); }
-        const mr = await pushMention(missed.map(x => x.c.ownerName), await mentionItems(cookie));
-        log('补报已推（' + missed.length + ' 个，@=' + (mr.ok ? '已发' : JSON.stringify(mr).slice(0, 120)) + '）');
+        const sent = await pushOwnerTexts(missed, await mentionItems(cookie), '【重点计划·昨日补报】');
+        if (!sent.items.length) { console.error('补报推送失败'); process.exit(1); }
+        log('补报已推（' + sent.items.length + ' 个，正文与 @ 已合并）');
         st.pushed = st.pushed || {};
-        st.pushed[yesterday] = (st.pushed[yesterday] || []).concat(missed.map(x => x.c.name));
+        st.pushed[yesterday] = (st.pushed[yesterday] || []).concat(sent.items.map(x => x.c.name));
       }
       st.compensatedFor = yesterday;
       writeState(st);   /* 标记/记录立刻落盘：后面就算提前 return，补报也不能重复发 */
@@ -397,15 +474,13 @@ function writeState(s) {
     return;
   }
 
-  const content = buildMessage(targets);
-  const r = await push(content);
-  if (!r.ok) { console.error('推送失败：' + JSON.stringify(r.detail)); process.exit(1); }
-  /* 【真 @】digest 发出后补一条 text @；名单查不到就只发 digest，不挡主流程。 */
-  const mr = await pushMention(targets.map(x => x.c.ownerName), await mentionItems(cookie));
-  log('已推送（' + targets.length + ' 个计划，@=' + (mr.ok ? '已发' : '未发') + '）');
+  const sent = await pushOwnerTexts(targets, await mentionItems(cookie));
+  if (!sent.items.length) { console.error('推送失败'); process.exit(1); }
+  await registerSandboxPushes(cookie, sent.items);
+  log('已推送（' + sent.items.length + ' 个计划，正文与 @ 已合并）');
   /* 记录今天实际推过的计划名（供跨天补报比对），只留最近 3 天，state 不无限膨胀 */
   const pushedKeep = {};
   Object.keys(st.pushed || {}).sort().slice(-2).forEach(d => { pushedKeep[d] = st.pushed[d]; });
-  pushedKeep[day] = ((st.pushed || {})[day] || []).concat(targets.map(x => x.c.name));
+  pushedKeep[day] = ((st.pushed || {})[day] || []).concat(sent.items.map(x => x.c.name));
   writeState(Object.assign({}, st, { day, key, ts: Date.now(), pushed: pushedKeep }));
 })().catch(e => { console.error('失败：' + (e && e.message)); process.exit(1); });
