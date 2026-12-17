@@ -453,13 +453,17 @@ function writeState(s) {
 
   if (!targets.length) { log('没有 AP>' + AP_MIN + ' 的重点计划，不推送'); return; }
 
-  /* 【方案 A】滤掉沙箱今天已推过的计划；全被滤掉 = 沙箱通道正常工作，兜底不打扰。 */
+  /* 【方案 A】滤掉沙箱今天已推过的计划；全被滤掉 = 沙箱通道正常工作，兜底不打扰。
+   * 同时滤掉自己 state 里今天已推过的：即使回写沙箱失败，下一轮也不会把刚发过的
+   * 计划再发一遍（此前只查沙箱，回写失败时会重复）。 */
   const pushed = await pushedNames(cookie);
-  if (pushed) {
+  const ownPushed = new Set((st.pushed && st.pushed[day]) || []);
+  if (pushed || ownPushed.size) {
     const before = targets.length;
-    targets = targets.filter(x => !pushed.has(String(x.c.name || '')));
-    log('沙箱今天已推 ' + (before - targets.length) + ' 个，兜底剩 ' + targets.length + ' 个');
-    if (!targets.length) { log('重点计划沙箱通道已全部推过，兜底通道不打扰'); return; }
+    targets = targets.filter(x => !ownPushed.has(String(x.c.name || ''))
+      && !(pushed && pushed.has(String(x.c.name || ''))));
+    log('已推记录过滤 ' + (before - targets.length) + ' 个，兜底剩 ' + targets.length + ' 个');
+    if (!targets.length) { log('重点计划已全部推过，兜底通道不打扰'); return; }
   }
 
   /* 【跨天不再重播（2026-11-02 用户报：每天 0 点把昨天的数据重新播一遍）】
