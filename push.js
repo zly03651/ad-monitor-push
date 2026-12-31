@@ -35,6 +35,39 @@ const DRY = process.env.DRY_RUN === '1';
 const STATE_DIR = path.join(process.cwd(), '.state');
 const STATE_FILE = path.join(STATE_DIR, 'last.json');
 
+/* ---------------- 统一跨通道台账（2026-12-31 方案C）----------------
+ * 【背景】高AP群三条通道：沙箱（事件驱动）、本脚本（看板快照）、push-aidata.js
+ * （aidata 直连）。跨通道去重原本全靠沙箱台账（推前查 /api/notify/pushed、发后
+ * 回写 /api/notify/register），查询或回写失败一律按"没推过"处理 —— 两条 Actions
+ * 通道各发各的，同一计划一天被推 2~3 遍。
+ * 【做法】两个推送步骤共用 .state/cross-ledger.json（随 actions/cache 的 .state
+ * 持久）：本步发送成功**立刻**登记，另一步推前读取过滤 —— 沙箱回写失败也拦得住
+ * 同仓另一条通道。补报单独记 comp（补的是哪天 + 名单），不影响今天正常推送的判定。
+ * 结构：{ day: 北京日, sent: { 计划名: {ts} }, comp: { day, names } }，跨天自动重置。 */
+const CROSS_FILE = path.join(STATE_DIR, 'cross-ledger.json');
+const normName = (n) => String(n || '').trim();
+function readCross(day) {
+  try {
+    const j = JSON.parse(fs.readFileSync(CROSS_FILE, 'utf8'));
+    if (j && j.day === day && j.sent && j.comp) return j;
+  } catch (e) { /* 首次 / 损坏 → 新建 */ }
+  return { day, sent: {}, comp: { day: '', names: [] } };
+}
+function crossSentSet(day) { return new Set(Object.keys(readCross(day).sent)); }
+function crossCompNames(day, compDay) {
+  const j = readCross(day);
+  return (j.comp && j.comp.day === compDay) ? (j.comp.names || []) : [];
+}
+function crossRecord(day, kind, names, compDay) {
+  const j = readCross(day);
+  if (kind === 'sent') names.forEach(n => { j.sent[normName(n)] = { ts: Date.now() }; });
+  else j.comp = {
+    day: compDay,
+    names: Array.from(new Set((j.comp && j.comp.day === compDay ? j.comp.names : []).concat(names.map(normName)))),
+  };
+  try { fs.mkdirSync(STATE_DIR, { recursive: true }); fs.writeFileSync(CROSS_FILE, JSON.stringify(j)); } catch (e) { /* 落盘失败不挡推送 */ }
+}
+
 const PW = (process.env.APP_PASSWORD || '').trim();
 const HOOK = (process.env.WECOM_WEBHOOK || '').trim();
 
@@ -431,13 +464,16 @@ function writeState(s) {
     const pushedYday = new Set((st.pushed && st.pushed[yesterday]) || []);
     const sb = await sandboxPushedNames(cookie, yesterday, idToName);
     if (sb) sb.forEach(n => pushedYday.add(n));
+    /* 【12-31 方案C】再排除另一条 Actions 通道今天已补过的（统一台账）——
+     * 旧版两条通道各补各的，昨晚达标的计划群里收到两条【昨日补报】。 */
+    const crossComp = crossCompNames(day, yesterday);
     const yd = pickTargetsFromHistory(snap, yesterday);
     if (!yd.length) {
       /* 快照里没有昨天那一行（沙箱刚重建 / 历史行还没生成）时绝不能标记已补报：
        * 一标就永远补不回来了（2026-11-23 实测：11-22 的两条因此整整漏了一天）。 */
       log('昨日补报：' + yesterday + ' 快照里没有历史行，暂不标记已补报，等数据齐了再补');
     } else {
-      const missed = yd.filter(x => !pushedYday.has(String(x.c.name || '')));
+      const missed = yd.filter(x => !pushedYday.has(String(x.c.name || '')) && !crossComp.includes(normName(x.c.name)));
       if (missed.length) {
         log('昨日补报：' + yesterday + ' 合格 ' + yd.length + ' 个，其中没推过 ' + missed.length + ' 个');
         const sent = await pushOwnerTexts(missed, await mentionItems(cookie), '【重点计划·昨日补报】');
@@ -445,6 +481,7 @@ function writeState(s) {
         log('补报已推（' + sent.items.length + ' 个，正文与 @ 已合并）');
         st.pushed = st.pushed || {};
         st.pushed[yesterday] = (st.pushed[yesterday] || []).concat(sent.items.map(x => x.c.name));
+        crossRecord(day, 'comp', sent.items.map(x => x.c.name), yesterday);   // 立刻登记，aidata 那步不再补同一条
       }
       st.compensatedFor = yesterday;
       writeState(st);   /* 标记/记录立刻落盘：后面就算提前 return，补报也不能重复发 */
@@ -455,13 +492,17 @@ function writeState(s) {
 
   /* 【方案 A】滤掉沙箱今天已推过的计划；全被滤掉 = 沙箱通道正常工作，兜底不打扰。
    * 同时滤掉自己 state 里今天已推过的：即使回写沙箱失败，下一轮也不会把刚发过的
-   * 计划再发一遍（此前只查沙箱，回写失败时会重复）。 */
+   * 计划再发一遍（此前只查沙箱，回写失败时会重复）。
+   * 【12-31 方案C】再滤掉统一台账里 aidata 通道今天已推过的 —— 沙箱查询/回写失败
+   * 也不再造成两条 Actions 通道各发一遍。 */
   const pushed = await pushedNames(cookie);
   const ownPushed = new Set((st.pushed && st.pushed[day]) || []);
-  if (pushed || ownPushed.size) {
+  const crossSent = crossSentSet(day);
+  if (pushed || ownPushed.size || crossSent.size) {
     const before = targets.length;
     targets = targets.filter(x => !ownPushed.has(String(x.c.name || ''))
-      && !(pushed && pushed.has(String(x.c.name || ''))));
+      && !(pushed && pushed.has(String(x.c.name || '')))
+      && !crossSent.has(normName(x.c.name || '')));
     log('已推记录过滤 ' + (before - targets.length) + ' 个，兜底剩 ' + targets.length + ' 个');
     if (!targets.length) { log('重点计划已全部推过，兜底通道不打扰'); return; }
   }
@@ -480,6 +521,9 @@ function writeState(s) {
 
   const sent = await pushOwnerTexts(targets, await mentionItems(cookie));
   if (!sent.items.length) { console.error('推送失败'); process.exit(1); }
+  /* 【12-31 方案C】先落统一台账（本地文件，最可靠），再回写沙箱台账：
+   * 即使回写失败，aidata 那一步也不会把同一条计划再推一遍。 */
+  crossRecord(day, 'sent', sent.items.map(x => x.c.name));
   await registerSandboxPushes(cookie, sent.items);
   log('已推送（' + sent.items.length + ' 个计划，正文与 @ 已合并）');
   /* 记录今天实际推过的计划名（供跨天补报比对），只留最近 3 天，state 不无限膨胀 */
