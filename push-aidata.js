@@ -325,7 +325,7 @@ function buildOwnerText(items, ownerName, titlePrefix) {
   });
   if (items.length > 10) lines.push('……等 ' + items.length + ' 个（只列前 10 个）');
   lines.push('——');
-  lines.push('AP = 充值 ÷ 付费用户数；同一计划一天只推一条，AP 数值发生变化（和上次不同）且仍 > '
+  lines.push('AP = 充值 ÷ 付费用户数；同一计划一天只推一条，AP 与上次推送不同（按显示精度取整）且仍 > '
     + AP_MIN + ' 会再推。');
   lines.push(bjNow().toISOString().slice(0, 16).replace('T', ' ') + '（北京时间）');
   return lines.join('\n');
@@ -371,7 +371,46 @@ function readState() {
 function writeState(s) {
   try { fs.mkdirSync(STATE_DIR, { recursive: true }); fs.writeFileSync(STATE_FILE, JSON.stringify(s)); } catch (e) { /* 无缓存不挡推送 */ }
 }
-const apChanged = (a, b) => Number(a) !== Number(b);   // 与 notify.js 同款：数值不同即变
+/* 【2026-12-31 方案A：按显示精度判变】本通道正文里 AP 用 toFixed(0) 展示（整数），
+ * 旧版用原始浮点比（Number(a)!==Number(b)）：68.4 → 68.6 显示都是 68，用户看到
+ * "AP 没变"却又收到一条"再次提醒"。现在按显示精度取整后比较：看到的数没变就是没变。
+ * （沙箱 notify.js 同日改为两位小数精度 —— 各通道对齐各自的展示位。） */
+const apChanged = (a, b) => Math.round(Number(a)) !== Math.round(Number(b));
+
+/* ---------------- 统一跨通道台账（2026-12-31 方案C）----------------
+ * 【背景】高AP群有三条通道：沙箱 pushFocusDigest（事件驱动）、本脚本（aidata 直连）、
+ * push.js（看板快照）。跨通道去重原本全靠沙箱台账（推前查 /api/notify/pushed、
+ * 发后回写 /api/notify/register），查询失败或回写失败一律按"没推过"处理 ——
+ * 于是两条 Actions 通道各发各的，同一计划一天被推 2~3 遍。
+ * 【做法】两个推送步骤共用一份本地台账 .state/cross-ledger.json（随 actions/cache
+ * 的 .state 目录跨运行持久）：本步发送成功**立刻**登记（不等沙箱回写结果），
+ * 另一步推前读取过滤 —— 沙箱回写失败也拦得住同仓的另一条通道。
+ * 结构：{ day: 北京日, sent: { 计划名: {ts} }（今天正常推送的）,
+ *         comp: { day: 补的是哪天, names: [...] }（今天替昨天补报的） }
+ * day 对不上自动整体重置（跨天归零）。 */
+const CROSS_FILE = path.join(STATE_DIR, 'cross-ledger.json');
+const normName = (n) => String(n || '').trim();
+function readCross(day) {
+  try {
+    const j = JSON.parse(fs.readFileSync(CROSS_FILE, 'utf8'));
+    if (j && j.day === day && j.sent && j.comp) return j;
+  } catch (e) { /* 首次 / 损坏 → 新建 */ }
+  return { day, sent: {}, comp: { day: '', names: [] } };
+}
+function crossSentSet(day) { return new Set(Object.keys(readCross(day).sent)); }
+function crossCompNames(day, compDay) {
+  const j = readCross(day);
+  return (j.comp && j.comp.day === compDay) ? (j.comp.names || []) : [];
+}
+function crossRecord(day, kind, names, compDay) {
+  const j = readCross(day);
+  if (kind === 'sent') names.forEach(n => { j.sent[normName(n)] = { ts: Date.now() }; });
+  else j.comp = {
+    day: compDay,
+    names: Array.from(new Set((j.comp && j.comp.day === compDay ? j.comp.names : []).concat(names.map(normName)))),
+  };
+  try { fs.mkdirSync(STATE_DIR, { recursive: true }); fs.writeFileSync(CROSS_FILE, JSON.stringify(j)); } catch (e) { /* 落盘失败不挡推送 */ }
+}
 
 /* ---------------- 推送时段 ---------------- */
 function hmToMin(s, dflt) {
@@ -489,12 +528,15 @@ async function registerSandboxPushes(items) {
     if (Array.isArray(snap)) {
       const yd = snap.filter(x => Number(x.ap) > AP_MIN);
       const logged = st.pushLog[yesterday] || {};
-      const missed = yd.filter(x => !logged[x.id]);
+      /* 【12-31 方案C】补报前还要排除另一条 Actions 通道今天已补过的（统一台账）——
+       * 旧版只查自己的 pushLog，两条通道各补各的，昨晚达标的计划群里收到两条补报。 */
+      const missed = yd.filter(x => !logged[x.id] && !crossCompNames(day, yesterday).includes(normName(x.name)));
       if (missed.length) {
         const sent = await pushOwnerTexts(missed, '【重点计划·昨日补报】');
         if (!sent.items.length) { console.error('补报推送失败'); process.exit(1); }
         log('昨日补报已推 ' + sent.items.length + ' 个（正文与 @ 已合并）');
         sent.items.forEach(x => { (st.pushLog[yesterday] = st.pushLog[yesterday] || {})[x.id] = { day: yesterday, ap: x.ap, ts: Date.now() }; });
+        crossRecord(day, 'comp', sent.items.map(x => x.name), yesterday);   // 立刻登记，push.js 那步不再补同一条
       }
       st.compensatedFor = yesterday;
       writeState(st);
@@ -520,11 +562,16 @@ async function registerSandboxPushes(items) {
   });
   if (!fresh.length) { writeState(st); log('当前候选均已推过且 AP 未变，不重复打扰'); return; }
 
-  /* 【12-03】再滤一遍看板沙箱今天已推过的（按计划名）。查不到清单(null)就跳过这层。 */
+  /* 【12-03】再滤一遍看板沙箱今天已推过的（按计划名）。查不到清单(null)就跳过这层。
+   * 【12-31 方案C】同时滤掉统一台账里本仓另一通道（push.js）今天已推过的 ——
+   * 就算沙箱查询失败、回写失败，两条 Actions 通道也不会再各发一遍。 */
   const sandboxSet = await sandboxPushedNames();
-  const toPush = sandboxSet ? fresh.filter(x => !sandboxSet.has(String(x.name))) : fresh;
+  const crossSet = crossSentSet(day);
+  const toPush = fresh.filter(x => (!sandboxSet || !sandboxSet.has(String(x.name))) && !crossSet.has(normName(x.name)));
   if (sandboxSet && toPush.length !== fresh.length) {
     log('跨通道去重：滤掉 ' + (fresh.length - toPush.length) + ' 个（沙箱已推）');
+  } else if (crossSet.size && toPush.length !== fresh.length) {
+    log('跨通道去重：滤掉 ' + (fresh.length - toPush.length) + ' 个（本仓另一通道已推）');
   }
   if (!toPush.length) {
     /* 不写 pushLog（本脚本没推），下一轮沙箱清单若变化仍可补推 */
@@ -545,7 +592,9 @@ async function registerSandboxPushes(items) {
 
   const sent = await pushOwnerTexts(toPush);
   if (!sent.items.length) { console.error('推送失败'); process.exit(1); }
-  /* 先回写沙箱台账，再落自己的 state：即使后面进程被杀，沙箱也不会把这条再推一次。 */
+  /* 【12-31 方案C】先落统一台账（本地文件，最可靠），再回写沙箱台账：
+   * 即使后面回写失败 / 进程被杀，push.js 那一步也不会把同一条计划再推一遍。 */
+  crossRecord(day, 'sent', sent.items.map(x => x.name));
   await registerSandboxPushes(sent.items);
   log('已推送 ' + sent.items.length + ' 个（正文与 @ 已合并）');
   sent.items.forEach(x => { (st.pushLog[day] = st.pushLog[day] || {})[x.id] = { day, ap: x.ap, ts: Date.now() }; });
